@@ -2,14 +2,15 @@
 # Checks format, resolves hostnames, and verifies reachability.
 
 import socket
+import concurrent.futures
 import subprocess
 import platform
 from typing import Dict, Optional, Tuple, List
 from dataclasses import dataclass
 
 from .utils import (
-    is_valid_domain, is_valid_ip, resolve_target,
-    get_all_ips_for_domain, Evidence, EvidenceType
+    is_valid_domain, is_valid_ip, resolve_target, normalize_target,
+    get_all_ips_for_domain, Evidence, EvidenceType, NEUTRAL
 )
 
 
@@ -38,7 +39,7 @@ class TargetValidator:
         self.timeout = timeout
 
     def validate(self, target: str) -> ValidationResult:
-        target = target.strip().lower()
+        target = normalize_target(target)
 
         if not self._validate_format(target):
             return ValidationResult(
@@ -104,50 +105,59 @@ class TargetValidator:
             evidence.append(Evidence(
                 source="ICMP Ping",
                 finding=f"Host {ip} responds to ICMP echo requests",
-                evidence_type=EvidenceType.CONFIRMED
+                evidence_type=EvidenceType.CONFIRMED,
+                polarity=NEUTRAL,
             ))
             return True, evidence
 
         evidence.append(Evidence(
             source="ICMP Ping",
             finding=f"Host {ip} does not respond to ICMP (may be filtered)",
-            evidence_type=EvidenceType.WEAK
+            evidence_type=EvidenceType.WEAK,
+            polarity=NEUTRAL,
         ))
 
-        for port in self.PROBE_PORTS:
-            if self._tcp_probe(ip, port):
-                evidence.append(Evidence(
-                    source="TCP Probe",
-                    finding=f"Host {ip} responds on TCP port {port}",
-                    evidence_type=EvidenceType.CONFIRMED
-                ))
-                return True, evidence
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self.PROBE_PORTS)) as pool:
+            results = dict(zip(self.PROBE_PORTS, pool.map(lambda p: self._tcp_probe(ip, p), self.PROBE_PORTS)))
+        open_ports = [p for p in self.PROBE_PORTS if results[p]]
+        if open_ports:
+            evidence.append(Evidence(
+                source="TCP Probe",
+                finding=f"Host {ip} responds on TCP port(s) {', '.join(map(str, open_ports))}",
+                evidence_type=EvidenceType.CONFIRMED,
+                polarity=NEUTRAL,
+            ))
+            return True, evidence
 
         return False, evidence
 
     def _icmp_ping(self, ip: str) -> bool:
-        param = "-n" if platform.system().lower() == "windows" else "-c"
-        timeout_param = "-w" if platform.system().lower() == "windows" else "-W"
+        system = platform.system().lower()
+        if system == "windows":
+            cmd = ["ping", "-n", "1", "-w", str(int(self.timeout * 1000)), ip]
+        elif system == "darwin":
+            cmd = ["ping", "-c", "1", "-W", str(int(self.timeout * 1000)), ip]  # macOS: milliseconds
+        else:
+            cmd = ["ping", "-c", "1", "-W", str(max(1, int(round(self.timeout)))), ip]
+        if ":" in ip and system != "windows":
+            cmd[0] = "ping6" if system == "darwin" else "ping"
 
         try:
             result = subprocess.run(
-                ["ping", param, "1", timeout_param, str(int(self.timeout * 1000 if platform.system().lower() == "windows" else self.timeout)), ip],
+                cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=self.timeout + 2
             )
             return result.returncode == 0
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError):
+        except (subprocess.SubprocessError, OSError):
             return False
 
     def _tcp_probe(self, ip: str, port: int) -> bool:
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
-            result = sock.connect_ex((ip, port))
-            sock.close()
-            return result == 0
-        except (socket.error, socket.timeout):
+            with socket.create_connection((ip, port), timeout=self.timeout):
+                return True
+        except OSError:
             return False
 
     def get_target_info(self, target: str) -> Dict:

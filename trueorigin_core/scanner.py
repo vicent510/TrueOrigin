@@ -1,12 +1,13 @@
 # Port discovery module
 # TCP connect scan for open port detection.
 
+import errno
 import socket
 import concurrent.futures
-from typing import List, Dict, Optional, Callable
+from typing import List, Optional, Callable
 from dataclasses import dataclass
 
-from .utils import PortInfo, Evidence, EvidenceType
+from .utils import PortInfo, Evidence, EvidenceType, NEUTRAL
 
 
 @dataclass
@@ -31,11 +32,28 @@ class PortScanner:
         81, 82, 83, 84, 85, 86, 87, 88, 89, 90,
         8001, 8002, 8008, 8081, 8082, 8083, 8084, 8085,
         8180, 8181, 8444, 8880, 8881, 9001, 9080, 9443,
-        10000, 10443, 4443, 5000, 5001, 7000, 7001, 7443
+        10000, 10443, 4443, 5000, 5001, 7000, 7001, 7443,
+        465, 587, 2052, 2053, 2082, 2083, 2086, 2087, 2095, 2096,
+        3000, 6379, 8008, 8443, 8800, 9200, 11211, 27017
     ]
 
     SERVICE_PORTS = {
         21: "FTP",
+        465: "SMTPS",
+        587: "SMTP-Submission",
+        993: "IMAPS",
+        995: "POP3S",
+        1433: "MSSQL",
+        1521: "Oracle",
+        2082: "cPanel",
+        2083: "cPanel-SSL",
+        2086: "WHM",
+        2087: "WHM-SSL",
+        3389: "RDP",
+        5900: "VNC",
+        9200: "Elasticsearch",
+        11211: "Memcached",
+        27017: "MongoDB",
         22: "SSH",
         23: "Telnet",
         25: "SMTP",
@@ -76,7 +94,8 @@ class PortScanner:
         evidence.append(Evidence(
             source="Port Scanner",
             finding=f"Initiating TCP connect scan on {len(ports)} ports",
-            evidence_type=EvidenceType.CONFIRMED
+            evidence_type=EvidenceType.CONFIRMED,
+            polarity=NEUTRAL,
         ))
 
         scanned = 0
@@ -112,7 +131,8 @@ class PortScanner:
                             source="Port Scanner",
                             finding=f"Port {port} is open ({service})",
                             evidence_type=EvidenceType.CONFIRMED,
-                            raw_data=banner
+                            raw_data=banner,
+                            polarity=NEUTRAL,
                         ))
                     elif state == "closed":
                         closed_ports.append(port)
@@ -127,7 +147,8 @@ class PortScanner:
         evidence.append(Evidence(
             source="Port Scanner",
             finding=f"Scan complete: {len(open_ports)} open, {len(closed_ports)} closed, {len(filtered_ports)} filtered",
-            evidence_type=EvidenceType.CONFIRMED
+            evidence_type=EvidenceType.CONFIRMED,
+            polarity=NEUTRAL,
         ))
 
         return ScanResult(
@@ -140,7 +161,8 @@ class PortScanner:
 
     def _probe_port(self, ip: str, port: int) -> tuple:
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_STREAM)
             sock.settimeout(self.timeout)
             result = sock.connect_ex((ip, port))
 
@@ -150,7 +172,7 @@ class PortScanner:
                 return ("open", banner)
             else:
                 sock.close()
-                if result == 111 or result == 10061:  # ECONNREFUSED
+                if result in (errno.ECONNREFUSED, 10061):  # 10061 = WSAECONNREFUSED
                     return ("closed", None)
                 return ("filtered", None)
 
@@ -163,14 +185,11 @@ class PortScanner:
         try:
             sock.settimeout(1.0)
 
-            if port in [80, 8080, 8000, 8888]:
+            if port in (80, 8080, 8000, 8008, 8888, 81, 3000, 5000):
                 sock.send(b"HEAD / HTTP/1.0\r\n\r\n")
-            elif port in [443, 8443, 9443]:
-                return None
-            elif port == 22:
-                pass
-            else:
-                sock.send(b"\r\n")
+            elif port in (443, 8443, 9443, 4443, 10443, 2053, 2083, 2087, 2096, 465, 993, 995):
+                return None  # TLS services: handled by the fingerprinter
+            # Other services (SSH, FTP, SMTP, ...) greet first: just listen
 
             banner = sock.recv(1024)
             return banner.decode('utf-8', errors='ignore').strip()[:200]
@@ -179,9 +198,9 @@ class PortScanner:
             return None
 
     def _guess_service(self, port: int) -> str:
-        if port in range(80, 90) or port in [8080, 8000, 8888]:
+        if port in range(80, 90) or port in [8080, 8000, 8008, 8888, 2052, 2082, 2086, 2095, 3000, 5000]:
             return "HTTP"
-        if port in range(443, 450) or port in [8443, 9443, 4443]:
+        if port in range(443, 450) or port in [8443, 9443, 4443, 10443, 2053, 2083, 2087, 2096]:
             return "HTTPS"
         if port in range(20, 24):
             return "FTP/SSH"

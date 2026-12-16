@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trueorigin"
+dynamic = ["version"]
+description = "Origin IP discovery and CDN/proxy analysis for authorized security testing"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.8"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "License :: OSI Approved :: MIT License",
+]
+
+[project.scripts]
+trueorigin = "trueorigin:main"
+
+[tool.setuptools]
+py-modules = ["trueorigin"]
+packages = ["trueorigin_core"]
+
+[tool.setuptools.dynamic]
+version = { attr = "trueorigin_core.__version__" }
